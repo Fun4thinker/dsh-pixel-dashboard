@@ -10,17 +10,13 @@
  * 于是也**不需要 React**：待办交互从 `ctx.uiSession` 上直接读快照并订阅
  * （那是 DSH 自己发布的全局可观察量），不必借助 hook。
  *
- * **待办的可观察量有两代，必须都认。** DSH 在 `0.1.6-alpha.2` 把待办从
- * `uiSession.pendingInteractions` 搬进了 `uiSession.sessionStatus`
- * （`Map<SessionId, {running, pendingInteraction, completionUnread}>`），旧属性被删除。
- * 而旧代码写的是 `uiSession.pendingInteractions`——属性不存在时可选链会把
- * 「API 没了」静默吞成 undefined，表现是**授权/提问永远不提醒**，既不报错也无迹象。
- * 见 {@link NotifierRuntime#pendingSource}。
+ * DSH 0.3 将 sessionStatus 拆为 Cordis 子服务。按全名取可选服务，兼容之前
+ * 的两种属性形式；任何一次待办读取失败都不能让任务完成通知一起停掉。
  *
  * ## 三条数据源与各自的节奏
  *
  *   - 宿主通知日志：4 秒一次，纯内存读取，很轻；
- *   - 待办交互：事件驱动（订阅），零轮询；
+ *   - 待办交互：事件驱动，每轮日志轮询时检查服务是否需要补订；
  *   - **余额 / 套餐额度：不再有任何轮询。** 那两项预警已按用户要求整体取消
  *     （它们应当「想看的时候看一眼」，不该打断人）；余额与额度现在改在会话标签页
  *     与输入框费用条里直接读，见 `client/sessionView.js` 与 `client/SessionCost.js`。
@@ -72,9 +68,7 @@ const RECENT_LIMIT = 20
  *
  * ## 变化检测
  *
- * {@link NotifyStore.prototype.patch} 会比较新旧快照，等价时不发布。日志轮询每
- * 4 秒跑一次，绝大多数轮次什么都没变；若每次都发布，`useSyncExternalStore`
- * 会因为快照引用变化让面板每 4 秒重渲染一次。
+ * {@link NotifyStore.prototype.patch} 只发布变化。最近成功取数时间只供打开的通知面板显示。
  */
 export class NotifyStore {
   constructor() {
@@ -88,6 +82,11 @@ export class NotifyStore {
     this.toast = undefined
     /** @type {string} 最近一次取数失败的原因。 */
     this.error = ''
+    this.running = false
+    this.lastPollAt = undefined
+    this.pendingState = 'waiting'
+    this.pendingError = ''
+    this.lastClick = undefined
     /** @type {object[]} 当前待办。 */
     this.pending = []
     /** 是否已经有过一次真实状态（面板据此区分「加载中」与「真的没有」）。 */
@@ -107,6 +106,11 @@ export class NotifyStore {
       toast: this.toast,
       error: this.error,
       pending: this.pending,
+      running: this.running,
+      lastPollAt: this.lastPollAt,
+      pendingState: this.pendingState,
+      pendingError: this.pendingError,
+      lastClick: this.lastClick,
     }
   }
 
@@ -141,6 +145,9 @@ export class NotifyStore {
     if (Object.hasOwn(fields, 'toast')) this.toast = fields.toast
     if (Object.hasOwn(fields, 'error')) this.error = fields.error
     if (Object.hasOwn(fields, 'pending')) this.pending = fields.pending
+    for (const key of ['running', 'lastPollAt', 'pendingState', 'pendingError', 'lastClick']) {
+      if (Object.hasOwn(fields, key)) this[key] = fields[key]
+    }
     this.ready = true
     const next = this.#build()
     if (sameSnapshot(this.snapshot, next)) return false
@@ -179,48 +186,26 @@ export class NotifyStore {
     this.patch({ recent: [entry, ...this.recent].slice(0, RECENT_LIMIT) })
   }
 
-  /**
-   * 记一次「点了通知之后跳转成不成功」。
-   *
-   * 单独一个字段而不是往 record 里塞：跳转发生在通知**已经展示之后**，
-   * 它需要更新的是那条已有记录，而不是新增一条。
-   * @param {{at:number,sessionId:string,ok:boolean,error?:string}} outcome - 结果。
-   */
-  noteClick(outcome) {
-    this.lastClick = outcome
-    const index = this.recent.findIndex((item) => item?.sessionId === outcome.sessionId)
-    if (index < 0) return
-    const target = this.recent[index]
-    const next = {
-      ...target,
-      clickFailed: outcome.ok ? undefined : String(outcome.error ?? '未知原因'),
-      clickOk: outcome.ok === true,
-    }
+  /** 同一会话可能连续发多条；点击和异步失败只改动当时那一条。 */
+  updateRecent(recordId, changes) {
+    const index = this.recent.findIndex((item) => item.recordId === recordId)
+    if (index < 0) return undefined
     const recent = [...this.recent]
-    recent[index] = next
+    recent[index] = { ...recent[index], ...changes }
     this.patch({ recent })
+    return recent[index]
   }
 
-  /**
-   * 发一条测试通知。
-   *
-   * 这是一条**自证**通道：「通知到底能不能弹」不该靠用户去等一个真实任务跑完来
-   * 推测。它走的是与真实提醒完全相同的路径——同一个派发方法、同一段判定逻辑，
-   * 因此能弹就说明整条链路通；弹不出来，问题必定在浏览器授权或系统通知设置上。
-   *
-   * 落进「最近通知」是刻意的：即使系统通知弹不出来（被系统勿扰、被浏览器静默），
-   * 面板里也会立刻多一条记录，用户至少能区分「没发出去」与「发出去了但没看见」。
-   */
-  publishTest() {
-    this.onTest?.()
+  /** 只测试本地派发或点击跳转，不伪造宿主的任务事件。 */
+  publishTest(mode) {
+    return this.onTest?.(mode) ?? { error: '通知服务未运行，请重启 DSH。' }
   }
 
   /**
    * 派发一条通知（内部与测试共用）。
    *
    * 通过 {@link NotifyStore.onFire} 交给运行时去弹——store 自己**不做**任何
-   * 与浏览器 API 相关的事，它只是状态。这样「测试通知」与「真实通知」共用同一条
-   * 派发路径，不会出现「测试能弹、真实不弹」这种最误导人的不一致。
+   * 与浏览器 API 相关的事。测试与真实通知共用本地派发路径，但不经过宿主的事件日志。
    * @param {object} spec - 文案。
    */
   publish(spec) {
@@ -231,14 +216,14 @@ export class NotifyStore {
    * 切到某条会话。
    *
    * 与 {@link NotifyStore.publishTest} 同一个套路：store 只声明「要切过去」这个
-   * 意图，真正碰产品的 sessions / layout 服务的动作住在运行时里（那里才有
+   * 意图，真正碰产品的 sessions / uiWorkspace 服务的动作住在运行时里（那里才有
    * 那两个服务的取值函数）。面板因此不必拿到运行时，也就不必再多一个跨模块单例
    * ——**状态与入口都只有这一个家**（这条约束在本文件顶部已经踩过一次）。
    * @param {string} sessionId - 目标会话 id。
    * @returns {boolean} 是否成功发起。
    */
-  openSession(sessionId) {
-    return this.onOpenSession?.(sessionId) === true
+  openSession(sessionId, entry) {
+    return this.onOpenSession?.(sessionId, entry) === true
   }
 }
 
@@ -256,6 +241,8 @@ function sameSnapshot(a, b) {
   if (a.ready !== b.ready) return false
   if (a.permission !== b.permission) return false
   if (a.error !== b.error) return false
+  if (a.running !== b.running || a.lastPollAt !== b.lastPollAt || a.lastClick !== b.lastClick) return false
+  if (a.pendingState !== b.pendingState || a.pendingError !== b.pendingError) return false
   if (a.toast !== b.toast) return false
   // 配置用 JSON 比：它是个小对象，且每次都是宿主给的新引用
   if (JSON.stringify(a.config ?? null) !== JSON.stringify(b.config ?? null)) return false
@@ -303,14 +290,15 @@ export class NotifierRuntime {
    * @param {NotifyStore} deps.store - 唯一的状态所有者（面板订阅的同一个对象）。
    * @param {() => object|undefined} deps.uiSession - 客户端 uiSession 服务（可缺）。
    * @param {() => object|undefined} deps.sessions - 客户端 sessions 服务（可缺）。
-   * @param {() => object|undefined} deps.layout - 客户端 layout 服务（可缺）；点通知切会话时要用。
+   * @param {() => object|undefined} [deps.sessionStatus] - 0.3 起独立的会话状态服务。
+   * @param {() => object|undefined} [deps.workspace] - 客户端会话导航服务。
    * @param {object} [deps.scope] - 全局对象，测试注入用。
    */
-  constructor({ store, uiSession, sessions, layout, workspace, scope = globalThis }) {
+  constructor({ store, uiSession, sessionStatus, sessions, workspace, scope = globalThis }) {
     this.store = store
     this.uiSession = uiSession
+    this.sessionStatus = sessionStatus
     this.sessions = sessions
-    this.layout = layout
     this.workspace = workspace
     /** AudioContext 复用一个，避免每次发声都新建（浏览器对实例数有限制）。 */
     this.soundCache = {}
@@ -324,7 +312,6 @@ export class NotifierRuntime {
      * 4 秒重渲染一次。见 {@link PresenceTracker}。
      */
     this.presence = new PresenceTracker(scope)
-    this.timers = []
     this.unsubscribe = undefined
     this.disposed = false
     /** 上一次据以判定「配置变了」的引用。 */
@@ -342,23 +329,29 @@ export class NotifierRuntime {
     this.storeUnsubscribe = store.subscribe(() => { this.#syncFromStore() })
     // 面板的「发一条测试通知」按钮经由 store 回到这里，于是测试与真实提醒
     // 走的是同一条派发路径（见 NotifyStore.publishTest 的说明）。
-    store.onFire = (spec, category) => { this.#fire(spec, category) }
+    this.onFire = (spec, category) => { this.#fire(spec, category) }
+    store.onFire = this.onFire
     // 面板里的「最近通知」行经由 store 回到这里：切会话要碰产品服务，
     // 而 store 刻意不持有任何服务取值函数（见 NotifyStore.openSession）。
-    store.onOpenSession = (sessionId) => this.openSession(sessionId)
+    store.onOpenSession = (sessionId, entry) => this.openSession(sessionId, entry)
     // 测试通知也尊重总开关：关了总开关还在弹，比不弹更让人困惑。
     //
     // 例外是**配置还没到手**（宿主取数失败、或刚加载）：此时用户是主动点的按钮，
     // 拦下来只会让他以为按钮坏了。他点这一下本来就只是想确认浏览器这一侧通不通，
     // 而这个判断不依赖宿主的配置。
-    store.onTest = () => {
-      if (this.config !== undefined && this.config.notifyEnabled === false) return
-      this.#fire({
-        title: '测试通知',
-        body: '看到这一条就说明通知链路是通的。',
-        tag: 'dsh-px-test',
+    store.onTest = (mode) => {
+      if (this.config?.notifyEnabled === false) return { error: '请先打开通知总开关。' }
+      // 在发送时固定目标。打开看板不会释放主视图，点击时用户可能已切到别的会话。
+      const sessionId = mode === 'session' ? this.currentSessionId() : undefined
+      if (mode === 'session' && !sessionId) return { error: '请先打开一条会话，再回到看板测试跳转。' }
+      const entry = this.#fire({
+        title: sessionId ? '测试会话跳转' : '测试通知',
+        body: sessionId ? '点击这条通知，返回发送测试时选中的会话。' : '这是一条用量看板测试通知，不会切换会话。',
+        tag: sessionId ? 'dsh-px-test-session' : 'dsh-px-test',
         level: 'ok',
+        sessionId,
       }, 'test')
+      return { recordId: entry.recordId, silentTest: this.config === undefined }
     }
     // 权限的初值从浏览器读一次写进 store：面板首帧就该显示真实状态。
     this.store.setPermission(permissionOf(scope))
@@ -404,15 +397,15 @@ export class NotifierRuntime {
 
   /** 开始工作：装订阅、起定时器、立刻跑一轮。 */
   start() {
+    if (this.disposed || this.interval !== undefined) return
     this.presence.start()
-    this.#ensurePendingSubscription()
-    this.readPending()
-    this.pollNotices()
-    // 只剩一条轮询：宿主通知日志。余额 / 额度那条 30 秒的轮询随预警一起删掉了。
-    this.timers.push(setInterval(() => {
-      this.#ensurePendingSubscription()
-      this.pollNotices()
-    }, NOTICE_POLL_MS))
+    const tick = () => {
+      void this.pollNotices()
+      this.readPending()
+    }
+    this.interval = setInterval(tick, NOTICE_POLL_MS)
+    this.store.patch({ running: true, lastPollAt: undefined, error: '' })
+    tick()
   }
 
   /**
@@ -428,101 +421,77 @@ export class NotifierRuntime {
     void this.permission
   }
 
-  /**
-   * 确保已订阅待办交互，必要时补订。
-   *
-   * 必须能**迟到的补上**：`uiSession` 由 DSH 的另一个插件提供，而我们的 effect
-   * 可能在它发布之前就跑起来了（客户端插件之间没有 apply 顺序保证）。只在
-   * `start()` 里试一次的做法会以「授权/提问永远不提醒」的形式静默失败——
-   * 既没有报错，也没有任何可见迹象。因此每一轮轮询都复查一次，代价只是一次
-   * 属性读取。
-   */
-  #ensurePendingSubscription() {
-    if (this.disposed || this.unsubscribe !== undefined) return
-    const found = this.#pendingSource()
-    if (found === undefined || typeof found.observable.subscribe !== 'function') return
-    this.unsubscribe = found.observable.subscribe(() => { this.readPending() })
-    this.readPending()
+  /** 先按全名取可选子服务。0.3 的父服务仍发布原始待办，最后才尝试旧版普通属性。 */
+  #pendingSource() {
+    const service = this.sessionStatus?.()
+    if (service?.getSnapshot) return { observable: service, kind: 'service' }
+    const session = this.uiSession?.()
+    const direct = session?.pendingInteractions
+    if (direct?.getSnapshot) return { observable: direct, kind: 'direct' }
+    const legacy = session?.sessionStatus
+    if (legacy?.getSnapshot) return { observable: legacy, kind: 'legacy' }
+    return undefined
   }
 
-  /**
-   * 待办可观察量：**新版走 `sessionStatus`，旧版走 `pendingInteractions`**。
-   *
-   * DSH 0.1.6-alpha.2 起把待办搬进了 `uiSession.sessionStatus`：那是一张
-   * `Map<SessionId, SessionStatus>`，每条含 `running` / `pendingInteraction` /
-   * `completionUnread`；原先直接发布待办的 `uiSession.pendingInteractions`
-   * （`Map<SessionId, interaction>`）**已被删除**。
-   *
-   * 为什么两代都认而不是直接改新接口：读不到属性时可选链得到的是 undefined，
-   * 那不是「暂时没有待办」，而是「我们与宿主对不上话」——两者在界面上完全一样
-   * （都不提醒），只认一代就会在对方那一代上永久静默失效。**先新后旧**，因为新版
-   * 是当前契约；旧的只作为还没升上来的宿主回落。
-   * @returns {{observable:object,read:(snapshot:object)=>Array<object>}|undefined} 可观察量与读数方式。
-   */
-  #pendingSource() {
-    const session = this.uiSession?.()
-    if (session === null || session === undefined) return undefined
-    // 新版：值是一层 SessionStatus，待办在它的 pendingInteraction 上
-    const status = session.sessionStatus
-    if (status !== undefined && status !== null && typeof status.getSnapshot === 'function') {
-      return {
-        observable: status,
-        read: (snapshot) => {
-          const out = []
-          snapshot.forEach((value, key) => {
-            const interaction = value?.pendingInteraction
-            if (interaction === undefined || interaction === null) return
-            // 会话 id 以状态表的键为准：它是这份数据的权威来源。待办自身若已带上
-            // 同名字段就原样保留（正常情况两者相同），缺失时才补，避免出现
-            // 「通知点了切不到会话」——那正是这条提醒存在的意义。
-            out.push(typeof interaction.sessionId === 'string' && interaction.sessionId !== ''
-              ? interaction
-              : { ...interaction, sessionId: String(key) })
-          })
-          return out
-        },
-      }
-    }
-    // 旧版：值**就是**那条待办
-    const legacy = session.pendingInteractions
-    if (legacy !== undefined && legacy !== null && typeof legacy.getSnapshot === 'function') {
-      return {
-        observable: legacy,
-        read: (snapshot) => {
-          const out = []
-          snapshot.forEach((interaction) => {
-            if (interaction !== undefined && interaction !== null) out.push(interaction)
-          })
-          return out
-        },
-      }
-    }
-    return undefined
+  #stopPending() {
+    this.pendingSource = undefined
+    this.pendingSnapshot = undefined
+    try { this.unsubscribe?.() } catch { /* 已卸载的服务不应阻止补订或清理。 */ }
+    this.unsubscribe = undefined
   }
 
   /** 停止工作。插件卸载时调用，必须能把所有定时器与订阅都撤掉。 */
   dispose() {
+    if (this.disposed) return
     this.disposed = true
     this.presence.stop()
-    for (const timer of this.timers) clearTimeout(timer)
-    this.timers = []
-    this.unsubscribe?.()
-    this.unsubscribe = undefined
+    clearInterval(this.interval)
+    this.pollController?.abort()
+    clearTimeout(this.toastTimer)
+    this.scope?.clearTimeout?.(this.focusTimer)
+    this.#stopPending()
     this.storeUnsubscribe?.()
     this.storeUnsubscribe = undefined
+    if (this.store.onFire === this.onFire) {
+      this.store.onFire = this.store.onTest = this.store.onOpenSession = undefined
+      if (this.store.toast) this.dismissToast()
+      this.store.patch({ running: false, pending: [], pendingState: 'waiting', pendingError: '' })
+    }
   }
 
   /**
    * 当前的待办列表（写进 store，并派发尚未提醒过的那些）。
    */
-  readPending() {
-    const found = this.#pendingSource()
-    const snapshot = found?.observable.getSnapshot?.()
-    const list = snapshot !== undefined && typeof snapshot.forEach === 'function'
-      ? found.read(snapshot)
-      : []
-    this.store.patch({ pending: list })
-    this.#notifyPending()
+  readPending(source) {
+    if (this.disposed || (source && source !== this.pendingSource)) return
+    try {
+      const found = source ?? this.#pendingSource()
+      if (!found) {
+        this.#stopPending()
+        this.store.patch({ pending: [], pendingState: 'waiting', pendingError: '' })
+        return
+      }
+      const { observable, kind } = found
+      if (!source) {
+        // Cordis 每次 get 都可能返回新代理。状态不变时快照引用稳定；不按代理身份重复订阅。
+        if (kind === this.pendingSource?.kind && observable.getSnapshot() === this.pendingSnapshot) return
+        this.#stopPending()
+        this.pendingSource = found
+        this.unsubscribe = observable.subscribe(() => this.readPending(found))
+      }
+      const snapshot = observable.getSnapshot()
+      const pending = []
+      snapshot.forEach((value, key) => {
+        const item = kind === 'direct' ? value : value?.pendingInteraction
+        if (item) pending.push(item.sessionId ? item : { ...item, sessionId: String(key) })
+      })
+      this.pendingSnapshot = snapshot
+      this.store.patch({ pending, pendingState: 'subscribed', pendingError: '' })
+      this.#notifyPending()
+    } catch (error) {
+      this.#stopPending()
+      this.store.patch({ pending: [], pendingState: 'error', pendingError: String(error?.message ?? error) })
+    }
   }
 
   /**
@@ -546,18 +515,17 @@ export class NotifierRuntime {
    * @returns {Promise<void>} 完成。
    */
   async pollNotices() {
-    if (this.disposed) return
-    // 每轮顺带同步一次权限：用户可能在浏览器站点设置里改过它。
-    this.syncPermission()
+    if (this.disposed || this.pollController) return
     try {
-      const payload = await fetchNotices({ since: this.seen.cursor })
+      this.pollController = new AbortController()
+      this.syncPermission()
+      const payload = await fetchNotices({ since: this.seen.cursor, signal: this.pollController.signal })
       if (this.disposed) return
+      if (!Number.isFinite(payload?.cursor) || !Array.isArray(payload.events)) {
+        throw new Error('宿主返回的通知日志格式不正确')
+      }
       // 配置随每次读取一起回来：面板在别的标签页改了设置，这边下一轮就同步。
-      if (payload?.config !== undefined) this.store.setConfig(payload.config)
-      this.store.patch({ error: '' })
-      // 配置刚到（或刚被打开）时补发一次待办提醒：首轮 readPending 跑在配置之前，
-      // 那时一律按「未启用」跳过（见 #notifyPending）。
-      this.#notifyPending()
+      this.store.patch({ config: payload.config ?? this.config, lastPollAt: Date.now(), error: '' })
       const { fresh, dropped } = this.seen.takeNotices(payload)
       if (dropped) {
         this.#push({
@@ -584,7 +552,9 @@ export class NotifierRuntime {
       }
     } catch (error) {
       // 取数失败保留上一次的最近通知，只记错误——把已显示的提醒擦掉只会让人困惑
-      this.store.patch({ error: String(error?.message ?? error) })
+      if (!this.disposed) this.store.patch({ error: String(error?.message ?? error) })
+    } finally {
+      this.pollController = undefined
     }
   }
 
@@ -605,30 +575,18 @@ export class NotifierRuntime {
    * ——「当前会话不打扰」实际处于永不生效的状态（用户关掉它也看不出差别，
    * 原因就在这里）。
    *
-   * 真正的事实来源有两个，按可靠性依次取：
-   *   1) `sessions.list.byId[id].retainedBy.mainView > 0` —— 主视图的 retain 计数，
-   *      这正是 DSH 自己 `isMain()` 的判据；
-   *   2) `uiSession.mainRetainId` —— 派生值，作为兜底。
+   * 使用公开的 `sessions.list.byId[id].retainedBy.mainView`，不猜测列表首行，
+   * 也不依赖 uiSession 内部字段。切换瞬间若两个主视图同时持有，宁可稍后再试。
    * @returns {string|undefined} 会话 id；判不出来时 undefined（调用方按「不静默」处理）。
    */
   currentSessionId() {
     try {
       const byId = this.sessions?.()?.list?.getSnapshot?.()?.byId
-      if (byId !== undefined && byId !== null) {
-        for (const [id, row] of Object.entries(byId)) {
-          if ((row?.retainedBy?.mainView ?? 0) > 0) return id
-        }
-      }
+      const ids = Object.keys(byId ?? {}).filter((id) => byId[id]?.retainedBy?.mainView > 0)
+      return ids.length === 1 ? ids[0] : undefined
     } catch {
-      // 读不出来就往下走兜底，绝不在这里抛。
+      return undefined
     }
-    try {
-      const retained = this.uiSession?.()?.mainRetainId
-      if (typeof retained === 'string' && retained !== '') return retained
-    } catch {
-      // 同上。
-    }
-    return undefined
   }
 
   /**
@@ -676,6 +634,7 @@ export class NotifierRuntime {
     const spec = composeNotice(notice)
     this.store.pushRecent({
       at: Date.now(),
+      recordId: Symbol(),
       category: 'quiet',
       ...spec,
       // 面板据此把这行标成「静默」，而不是让用户以为它本该弹却没弹。
@@ -683,63 +642,40 @@ export class NotifierRuntime {
     })
   }
 
-  /**
-   * 切换界面到某条会话。
-   *
-   * ## 为什么要点通知就切过去
-   *
-   * 「你的任务失败了」「有授权在等你」这类提醒，价值全在**接下来那一眼**。
-   * 点开通知却停在原处，用户还得自己去侧栏里找出是哪条会话——提醒等于只做了
-   * 一半。所以点通知直接切到它说的那条会话。
-   *
-   * ## 两个动作，缺一不可
-   *
-   *   1) `sessions.open(id)` —— 选中那条会话；
-   *   2) `layout.selectPanel(null)` —— **退出主区面板**。
-   *
-   * 第 2 步最容易漏，也最要命：用户很可能正停在「用量看板」这类主区面板上，
-   * 那时只调 `open()` 只是把选中项改了，主区**仍然显示着面板**——看起来就是
-   * 「点了没反应」。必须同时把面板关掉，会话界面才会真的露出来。
-   *
-   * ## 失败一律安静
-   *
-   * `open()` 对列表里不存在的 id 会抛错（会话可能已经被删了，或者它属于另一台
-   * 机器——账本里那些记录就没有本机会话）。点通知是**附加**功能，绝不能因为
-   * 一条陈旧的通知把运行时的轮询打断。
-   * @param {string} sessionId - 目标会话 id。
-   * @returns {boolean} 是否真的切过去了。
-   */
-  openSession(sessionId) {
+  /** DSH 自行选择会话并退出主面板；同步返回只代表发起成功，不代表内容已加载。 */
+  openSession(sessionId, entry, source = '最近通知', focusRequest) {
     const id = typeof sessionId === 'string' ? sessionId.trim() : ''
-    if (id === '') return false
-    // 切换会话的正主是 `uiWorkspace.openSession(target)`。它内部做三件事：
-    // `sessions.retain(target, { source: 'mainView' })`（让主视图持有这条会话，
-    // 也是 `retainedBy.mainView` 的计数来源）、写 selection、再
-    // `layout.selectPanel(null)` 退出主区面板。
-    //
-    // 早先这里调的是 `sessions.open(id)`——那个方法在 0.2.1 的客户端控制器上
-    // **根本不存在**（实测 `open=undefined`，方法表里只有 retain/using/fork/...），
-    // 于是异常被 catch 吞掉，表现就是「点通知只把窗口带到前台、会话没切」。
+    if (this.disposed || id === '') return false
+    let error
     try {
       const workspace = this.workspace?.()
-      if (workspace !== undefined && typeof workspace.openSession === 'function') {
-        workspace.openSession(id)
-        return true
+      if (typeof workspace?.openSession !== 'function') throw new Error('DSH 会话导航服务尚未就绪')
+      const sessions = this.sessions?.()
+      const address = sessions?.subagentAddress?.(id)
+      const parent = entry?.parentSessionId
+      if (address && (address.childSessionId !== id || (parent && address.parentSessionId !== parent))) {
+        throw new Error('子会话地址不一致，未切换会话')
       }
-    } catch (error) {
-      // 会话可能已被删除、或属于另一台机器：不让它打断运行时。
-      this.lastOpenError = String(error?.message ?? error)
-      return false
+      // 新建的子会话可能还未进入列表。仅支持子地址的客户端才传对象；旧版继续传 ID。
+      const fallback = typeof sessions?.subagentAddress === 'function' && entry?.subagent && parent && parent !== id
+        ? { parentSessionId: parent, childSessionId: id, mode: 'unknown' }
+        : id
+      workspace.openSession(address ?? fallback)
+    } catch (cause) {
+      error = String(cause?.message ?? cause) || '无法打开此会话'
     }
-    // 兜底：服务缺失时至少退出主区面板，免得看起来「完全没反应」。
-    try {
-      const layout = this.layout?.()
-      if (layout !== undefined && typeof layout.selectPanel === 'function') layout.selectPanel(null)
-    } catch {
-      // 面板服务缺失：不阻断。
+    if (entry) {
+      const click = { at: Date.now(), source, ok: !error, error, focus: focusRequest ? 'pending' : undefined }
+      this.store.updateRecent(entry.recordId, { clickFailed: error, clickOk: !error })
+      this.store.patch({ lastClick: click })
+      // 唤起命令异步结束。先前点击的结果不能覆盖后一次跳转，也不能延迟会话导航。
+      focusRequest?.then((result) => {
+        if (this.disposed || this.store.lastClick !== click) return
+        const focus = result.ok && result.attempted ? 'requested' : 'failed'
+        this.store.patch({ lastClick: { ...click, focus, focusError: result.detail } })
+      })
     }
-    this.lastOpenError = 'uiWorkspace 服务不可用（宿主版本过旧？）'
-    return false
+    return !error
   }
 
   /**
@@ -779,15 +715,15 @@ export class NotifierRuntime {
    * @param {string} category - 类别（面板展示与统计用）。
    */
   #fire(spec, category) {
-    const failure = this.#deliver(spec)
-    this.#push(spec, category, failure)
+    const entry = { ...spec, recordId: Symbol() }
+    const failure = this.#deliver(entry)
+    return this.#push(entry, category, failure)
   }
 
   /**
    * 尝试弹系统通知。
    *
-   * 返回值刻意区分三种「没弹」：**undefined = 正常**（含「没授权，按设计回落提示条」）、
-   * 字符串 = 本可以弹却失败了，原因要写进最近通知给用户看。
+   * 同步异常返回错误；无权限时由 #push 显示页内提示。异步失败由 onerror 补记。
    * @param {object} spec - 文案。
    * @returns {string|undefined} 失败原因；正常返回 undefined。
    */
@@ -797,7 +733,8 @@ export class NotifierRuntime {
     if (typeof Notification !== 'function') return '环境里没有 Notification，无法弹系统通知'
     try {
       // 提示音口径：自己发声时把系统通知设成 silent，否则会「系统一声 + 插件一声」。
-      const plan = soundPlan(this.config)
+      // 首次取数前只允许手动测试。还不知道用户是否关闭了声音时不能擅自响铃。
+      const plan = soundPlan(this.config ?? { notifySound: 'off' })
       // tag 让**同一轮**会话的新通知替换旧的那条，而不是在通知中心堆成一列
       // （同一条会话跑了很多轮时尤其明显）。
       // `silent` **只在需要静音时才传**：默认的「跟随系统」什么都不传，
@@ -805,13 +742,19 @@ export class NotifierRuntime {
       const options = { body: spec.body, tag: spec.tag }
       if (plan.silent) options.silent = true
       const notification = new Notification(spec.title, options)
+      notification.onerror = () => {
+        if (this.disposed) return
+        const entry = this.store.updateRecent(spec.recordId, { failed: '系统未能显示通知，已改用页内提示' })
+        if (entry) this.#showToast(entry)
+      }
       // 自己发声放在构造之后：通知构造失败时不该还有一声孤零零的响。
       if (plan.play !== undefined) this.#playSound(plan)
       // 点通知切到那条会话。只在**确实带着会话 id** 时挂这个回调：
-      // 测试通知那类不属于任何会话的提醒，点它切会话是无意义的动作。
+      // 普通测试不切会话；跳转测试和任务提醒都绑定发送时的会话。
       const sessionId = typeof spec.sessionId === 'string' ? spec.sessionId.trim() : ''
       if (sessionId !== '') {
         notification.onclick = () => {
+          if (this.disposed) return false
           // ## 顺序是这里最要紧的东西（踩过回退）
           //
           // 曾经能生效的版本里，切会话那一步是**立刻抛错**的（调了不存在的
@@ -830,9 +773,12 @@ export class NotifierRuntime {
           // 渲染进程自己提不动窗口（实测 window.focus() 无效），所以请宿主代劳：
           // 宿主用系统命令唤起 `dsh://open`，由 Electron 主进程的
           // focusPrimaryWindow() 做 restore→show→focus。失败也不影响切会话。
-          void requestFocus()
+          // 只有桌面窗口才能请求本机宿主唤起 DSH。Web（包括远程浏览器）只聚焦本页。
+          const focusRequest = 'dshDesktop' in this.scope ? requestFocus() : undefined
           try {
-            this.scope?.setTimeout?.(() => {
+            this.scope?.clearTimeout?.(this.focusTimer)
+            this.focusTimer = this.scope?.setTimeout?.(() => {
+              if (this.disposed) return
               try {
                 this.scope?.focus?.()
               } catch {
@@ -851,13 +797,7 @@ export class NotifierRuntime {
           // 切会话放最后：这一步会重建主区，可能占住渲染进程。
           // 结果**必须可见**——用户报过「点了没反应」，而当时异常被吞掉，
           // 只能靠反查宿主 API 才查出来（sessions.open 根本不存在）。
-          try {
-            const ok = this.openSession(sessionId)
-            this.store.noteClick({ at: Date.now(), sessionId, ok, error: this.lastOpenError })
-          } catch (error) {
-            this.store.noteClick({ at: Date.now(), sessionId, ok: false, error: String(error?.message ?? error) })
-          }
-          return true
+          return this.openSession(sessionId, spec, '系统通知', focusRequest)
         }
       }
       return undefined
@@ -883,20 +823,21 @@ export class NotifierRuntime {
     this.store.pushRecent(entry)
     // 系统通知不可用时，页面内提示条是**唯一**的可见通道，必须亮出来。
     // 可用时不再叠加：系统通知已经弹过一次，页面里再来一条是重复打扰。
-    if (this.permission !== 'granted') this.#showToast(entry)
+    if (failure || this.permission !== 'granted') this.#showToast(entry)
+    return entry
   }
 
   /** 显示页面内提示条（自动消失）。 */
   #showToast(entry) {
     this.store.patch({ toast: entry })
     this.#renderToast()
-    const timer = setTimeout(() => {
+    clearTimeout(this.toastTimer)
+    this.toastTimer = setTimeout(() => {
       if (this.store.toast === entry) {
         this.store.patch({ toast: undefined })
         this.#renderToast()
       }
     }, TOAST_MS)
-    this.timers.push(timer)
   }
 
   /**
@@ -941,7 +882,7 @@ export class NotifierRuntime {
         box.classList.add('px-toast-clickable')
         box.addEventListener('click', () => {
           this.dismissToast()
-          this.openSession(sessionId)
+          this.openSession(sessionId, entry, '页内提示')
         })
       }
       host.appendChild(box)
@@ -967,14 +908,13 @@ export class NotifierRuntime {
  * @returns {NotifierRuntime|undefined} 运行时；环境不支持时 undefined。
  */
 export function installNotifier(ctx, store) {
+  let runtime
   try {
-    const runtime = new NotifierRuntime({
+    runtime = new NotifierRuntime({
       store,
       uiSession: () => ctx.get('uiSession'),
+      sessionStatus: () => ctx.get('uiSession.sessionStatus'),
       sessions: () => ctx.get('sessions'),
-      // layout 只在「点通知切会话」时用到；它可能缺失（旧宿主 / 服务未就绪），
-      // 那时会话仍会切换，只是不再额外退出主区面板。
-      layout: () => ctx.get('layout'),
       // 切换会话的正主：uiWorkspace.openSession(target)。
       // 不能用 sessions.open —— 0.2.1 的 sessions 服务没有这个方法。
       workspace: () => ctx.get('uiWorkspace'),
@@ -988,6 +928,8 @@ export function installNotifier(ctx, store) {
     }, 'pixel-dashboard: 通知运行时')
     return runtime
   } catch (error) {
+    runtime?.dispose()
+    store.patch({ running: false, error: String(error?.message ?? error) })
     console.warn('[dsh-pixel-dashboard] 通知运行时未能启动：', error)
     return undefined
   }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-pixel-dashboard",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "description": "DSH 用量与费用看板：多厂商模型单价（内置官方价 + 按提供商分页自定义）、Token 与消费趋势、模型分布与费用明细、官方账号余额与套餐额度、会话内「费用」标签页、侧栏时段指示灯与输入框费用条、任务类系统通知。不改产品界面配色",
   "keywords": [
     "dsh",
@@ -61,7 +61,7 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
-    "@deepseek-ai/dsh-host-webserver": ">=0.1.2-rc.1 <0.3.0"
+    "@deepseek-ai/dsh-host-webserver": ">=0.1.2-rc.1 <0.3.0 || ^0.3.0-rc.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {
@@ -74,7 +74,7 @@
   "scripts": {
     "build": "node tools/build.mjs",
     "verify": "node tools/verify.mjs",
-    "test": "node tools/test.mjs && node tools/test-stream-timing.mjs && node tools/test-review.mjs && node tools/test-review-cache.mjs && node tools/test-dock-detail.mjs && node tools/test-patch-layer.mjs && node tools/test-subscription-value.mjs --built && node tools/test-subscription-value-host.mjs --built && node tools/test-purchasing-power.mjs --built",
+    "test": "node tools/test.mjs && node tools/test-notifications.mjs && node tools/test-stream-timing.mjs && node tools/test-review.mjs && node tools/test-review-cache.mjs && node tools/test-dock-detail.mjs && node tools/test-patch-layer.mjs && node tools/test-subscription-value.mjs --built && node tools/test-subscription-value-host.mjs --built && node tools/test-purchasing-power.mjs --built",
     "preflight": "node tools/preflight.mjs",
     "render-check": "node tools/test-review-loading.mjs --built && node tools/test-metric-semantics.mjs --built && node tools/test-settings.mjs --built && node tools/test-dock-ui.mjs --built && node tools/test-resource-ui.mjs --built && node tools/render-check.mjs",
     "install:official": "node tools/install-official.mjs",

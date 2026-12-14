@@ -363,12 +363,8 @@ const themeStub = {
   },
 }
 /**
- * 待办交互的可观察量替身，**新版 `ctx.uiSession.sessionStatus`**。
- *
- * DSH 0.1.6-alpha.2 删掉了 `uiSession.pendingInteractions`，待办改为挂在
- * `sessionStatus` 那张 `Map<SessionId, SessionStatus>` 的 `pendingInteraction` 上。
- * 插件必须走新版，因此这里的替身**刻意只提供新版**——若代码回退到旧属性，
- * 这个替身会让它一条待办都读不到，闸门立刻失败（这正是我们要防的静默失效）。
+ * DSH 0.3：独立子服务可按全名读取，未声明注入时直接取父服务的同名属性会抛错。
+ * 旧版普通属性的兼容性由后面的「配置后到时的待办补发」覆盖。
  *
  * 必须给一个**真的**可观察量：给 undefined 会让那条分支静默跳过，闸门全绿却
  * 什么都没测到。
@@ -384,10 +380,11 @@ function statusSnapshotOf() {
   return out
 }
 const uiSessionStub = {
-  sessionStatus: {
-    getSnapshot: () => statusSnapshotOf(),
-    subscribe: (listener) => { pendingListeners.add(listener); return () => { pendingListeners.delete(listener) } },
-  },
+  get sessionStatus() { throw new Error('cannot get property "uiSession.sessionStatus" without inject') },
+}
+const statusService = {
+  getSnapshot: () => statusSnapshotOf(),
+  subscribe: (listener) => { pendingListeners.add(listener); return () => { pendingListeners.delete(listener) } },
 }
 /** 当前选中的会话（供「当前会话不打扰」判定）。 */
 const sessionsStub = {
@@ -404,6 +401,7 @@ const ctx = {
   get(name) {
     if (name === 'theme') return themeStub
     if (name === 'uiSession') return uiSessionStub
+    if (name === 'uiSession.sessionStatus') return statusService
     if (name === 'sessions') return sessionsStub
     if (name === 'slots') {
       return {
@@ -858,11 +856,7 @@ must(
 // 9c) 点通知 → 切到那条会话。
 //
 // 这是用户报的问题：「系统通知点击后打开，没有切换到对应会话界面」。
-// 要成立必须**两个动作都做**：
-//   1) sessions.open(id) —— 选中那条会话；
-//   2) layout.selectPanel(null) —— 退出主区面板。
-// 第 2 步最容易漏：用户往往正停在「用量看板」上，只调 open() 的话主区仍然
-// 显示看板，看起来就是「点了没反应」。因此这条闸门对两个动作都断言。
+// 由 uiWorkspace.openSession 负责选择会话并退出主区面板；缺少服务时不得露出无关会话。
 {
   const { NotifierRuntime } = await import(pathToFileURL(join(root, 'lib', 'client', 'Notifier.js')).href)
   const shown = []
@@ -1352,9 +1346,17 @@ must(
       hasTest === (permission === 'granted'),
       `「发一条测试通知」只应在已授权时出现（当前 ${permission}，出现=${hasTest}）`,
     )
+    must(html.includes('测试会话跳转') === (permission === 'granted'), '跳转测试只在系统通知已授权时展示')
   }
   must(seenLabels.size === 4, '四种权限状态应有四条不同的措辞，不能合并')
   store.setPermission('granted')
+  store.patch({ running: true, lastPollAt: Date.now(), pendingState: 'error', pendingError: '订阅测试异常',
+    lastClick: { at: Date.now(), source: '系统通知', ok: true, focus: 'failed', focusError: 'HTTP 503' } })
+  const diagnostics = renderToStaticMarkup(React.createElement(NotifyPanel))
+  for (const label of ['通知服务运行中', '上次成功取数', '订阅测试异常', '已请求打开会话', 'HTTP 503']) {
+    must(diagnostics.includes(label), `通知面板应独立显示诊断：${label}`)
+  }
+  store.patch({ running: false, lastPollAt: undefined, pendingState: 'waiting', pendingError: '', lastClick: undefined })
 }
 
 // 10) 配置后到时的待办补发：这是**页面加载时就已经存在的授权请求**这一真实场景。

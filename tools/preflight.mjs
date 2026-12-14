@@ -7,6 +7,9 @@
  * 用法: node tools/preflight.mjs
  */
 import { strict as assert } from 'node:assert'
+import childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { syncBuiltinESMExports } from 'node:module'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
@@ -2401,6 +2404,13 @@ sessionEventHandlers[0](subSubject, {
 const subEvents = JSON.parse((await call(notifyRoute, 'GET', '/dsh-pixel/notify?since=0')).body).events
 const subEntry = subEvents.at(-1)
 assert.equal(subEntry.subagent, true, '子智能体的 turn/end 必须标成 subagent')
+assert.equal(subEntry.parentSessionId, 'session-lead', '未进入客户端索引的子会话需要直接父地址')
+for (const origin of ['side', 'rewind', undefined]) {
+  const event = { type: 'turn/end', time: 3, data: { turn: 1, reason: { kind: 'completed' } } }
+  const entry = noticeOf({ id: 'ordinary', header: { origin, parentSession: 'source' } }, event)
+  assert.equal(entry.parentSessionId, undefined, '普通分支的来源不能被当成子智能体导航地址')
+  if (origin) assert.equal(entry.subagent, undefined)
+}
 assert.equal(subEntry.agentName, 'alice', `通知里应写出是哪一个子智能体，实际 ${JSON.stringify(subEntry)}`)
 assert.equal(subEntry.agentLabel, '审查通知文案', '应带上 spawn 时那句职责说明')
 
@@ -2492,11 +2502,32 @@ const focusGet = await call(focusRoute, 'GET', '/dsh-pixel/focus')
 assert.equal(focusGet.statusCode, 405, '/focus 的 GET 应返回 405')
 const focusCrossSite = await call(focusRoute, 'POST', '/dsh-pixel/focus', undefined, { 'sec-fetch-site': 'cross-site' })
 assert.equal(focusCrossSite.statusCode, 403, '/focus 的跨站 POST 应被拒绝')
-const focusOk = await call(focusRoute, 'POST', '/dsh-pixel/focus')
-assert.equal(focusOk.statusCode, 200, '/focus 的正常 POST 应返回 200')
-const focusBody = JSON.parse(focusOk.body)
-assert.equal(typeof focusBody.attempted, 'boolean', '/focus 应回报 attempted')
-assert.equal(typeof focusBody.ok, 'boolean', '/focus 应回报 ok')
+// 测试绝不真的启动 dsh://open 或改变用户的前台窗口。覆盖异步启动错误、非零退出和正常退出。
+const realSpawn = childProcess.spawn
+try {
+  for (const outcome of ['error', 1, 0]) {
+    let launch
+    childProcess.spawn = (command, args) => {
+      launch = { command, args }
+      const child = new EventEmitter()
+      queueMicrotask(() => {
+        if (outcome === 'error') child.emit('error', new Error('opener unavailable'))
+        else child.emit('exit', outcome)
+      })
+      return child
+    }
+    syncBuiltinESMExports()
+    const response = await call(focusRoute, 'POST', '/dsh-pixel/focus')
+    assert.equal(response.statusCode, 200)
+    assert.equal(launch.args.at(-1), 'dsh://open')
+    const result = JSON.parse(response.body)
+    assert.equal(result.attempted, true)
+    assert.equal(result.ok, outcome === 0, '仅启动命令正常退出时才能报告请求成功')
+  }
+} finally {
+  childProcess.spawn = realSpawn
+  syncBuiltinESMExports()
+}
 
 // ── 自定义单价：用户不必改源码就能补一个官方价 ──────────────────────
 //

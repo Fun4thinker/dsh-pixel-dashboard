@@ -1,5 +1,8 @@
 # 插件能力请求：桌面端需要「通知点击 → 激活窗口」与最小化的窗口聚焦通道
 
+> 这是向上游请求原生聚焦能力的历史草案。看板 3.1.1 可在收到点击后通过宿主请求 `dsh://open`，
+> 但不能保证前台激活或恢复已销毁页面的点击回调。现行行为和验证步骤见[通知说明](notifications.md)。
+>
 > 提交位置：**Discussions**（README 指定 "Submit feedback or bug reports through GitHub Discussions"）。
 > 建议分类：Feature request / Plugin development。
 

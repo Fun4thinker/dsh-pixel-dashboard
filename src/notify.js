@@ -219,7 +219,7 @@ export function cancelText(cause) {
  *   - `origin === 'subagent'` —— 它**是不是**一个子代理（语义标记）；
  *   - `parentSession` —— 直接父会话 id（关系事实）。
  *
- * 两个都认，任一个成立即算子智能体：
+ * 已明确标记为旁聊、回退等类型的不能归为子智能体。未标记的旧记录保留文案兼容：
  *   - 只看 `parentSession` 会在「链断了」时漏判——父会话被删、或续跑的子会话在
  *     父进程先销毁时短暂独立存活（DSH `roster.ts` 有注解），那些会话仍然是子代理；
  *   - 只看 `origin` 又依赖宿主一定写了这个字段（它是可选的）。
@@ -232,7 +232,7 @@ export function cancelText(cause) {
  */
 export function isSubagentHeader(header) {
   if (header === null || typeof header !== 'object') return false
-  if (header.origin === 'subagent') return true
+  if (header.origin !== undefined) return header.origin === 'subagent'
   return typeof header.parentSession === 'string' && header.parentSession !== ''
 }
 
@@ -283,6 +283,11 @@ export function noticeOf(session, event, workspace, agent) {
   // 客户端不必再猜。缺失 = 主会话 = 改动前的行为。
   if (isSubagentHeader(session?.header)) {
     notice.subagent = true
+    // 导航比文案要求更严格：旁聊、回退和一些旧分支也有 parentSession。
+    const parent = session.header.parentSession
+    if (session.header.origin === 'subagent' && typeof parent === 'string' && parent.trim() && parent !== sessionId) {
+      notice.parentSessionId = parent
+    }
     const name = truncate(agent?.name, MAX_AGENT_NAME_CHARS)
     if (name !== undefined) notice.agentName = name
     const label = truncate(agent?.label, MAX_AGENT_LABEL_CHARS)

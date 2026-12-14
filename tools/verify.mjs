@@ -28,6 +28,7 @@ const STEPS = [
   // 而那只在「热重载 / 启用停用」时才发生——单跑一次 apply 的闸门看不出问题。
   ['宿主路由生命周期（tools/test-lifecycle.mjs）', 'test-lifecycle.mjs'],
   ['宿主预检 + 非空数据闸门（tools/preflight.mjs）', 'preflight.mjs'],
+  ['通知订阅隔离、会话地址与唤起反馈', 'test-notifications.mjs'],
   ['客户端渲染闸门（tools/render-check.mjs）', 'render-check.mjs'],
   // 真实 DOM 闸门放在最后：它验的是「东西被放到哪里去了」。服务端渲染那一关拿不到
   // DOM，只能查源码字符串，而这块连续踩过两次「代码看着对、产出的 DOM 是错的」。

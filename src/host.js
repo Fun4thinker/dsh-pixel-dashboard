@@ -77,21 +77,23 @@ const ROUTE_PREFIX = '/dsh-pixel'
 async function raiseDesktopWindow() {
   try {
     const { spawn } = await import('node:child_process')
-    if (process.platform === 'win32') {
-      // `start` 是 cmd 内建命令；第一个空串是窗口标题占位，否则带引号的 URL 会被
-      // 当成标题而不是目标（这是 start 的经典坑）。
-      const child = spawn('cmd', ['/c', 'start', '', 'dsh://open'], {
-        detached: true,
-        stdio: 'ignore',
-        windowsVerbatimArguments: false,
-      })
+    const windows = process.platform === 'win32'
+    const opener = windows ? 'cmd.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open'
+    // start 的空标题占位不可省，/d 禁用 cmd 的自动运行命令。协议和参数均为固定值。
+    const args = windows ? ['/d', '/c', 'start', '', 'dsh://open'] : ['dsh://open']
+    const child = spawn(opener, args, { stdio: 'ignore', windowsHide: true })
+    // spawn 返回不代表命令已成功；异步 error 若无人监听，反而会让宿主进程退出。
+    // 即使启动命令退出码为 0，也只能确认已发出请求，不能确认 Windows 已让窗口置前。
+    return await new Promise((resolve) => {
+      const finish = (ok, detail) => {
+        clearTimeout(timeout)
+        resolve({ attempted: true, ok, detail })
+      }
+      const timeout = setTimeout(() => finish(false, '等待唤起命令超时'), 5_000)
+      child.once('error', (error) => finish(false, `唤起命令无法启动（${error.code ?? '未知错误'}）`))
+      child.once('exit', (code) => finish(code === 0, code === 0 ? undefined : `唤起命令退出码：${code ?? '中断'}`))
       child.unref?.()
-      return { attempted: true, ok: true }
-    }
-    const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'
-    const child = spawn(opener, ['dsh://open'], { detached: true, stdio: 'ignore' })
-    child.unref?.()
-    return { attempted: true, ok: true }
+    })
   } catch (error) {
     return {
       attempted: true,

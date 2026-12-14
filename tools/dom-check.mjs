@@ -1228,5 +1228,53 @@ const results = []
   }
 }
 
+// 通知设置：测试按钮走真实运行时，但系统通知、会话和窗口完全使用本进程内的替身。
+{
+  const { NotifyPanel } = await import('../lib/client/dashboard.js')
+  const { notifyStore, NotifierRuntime } = await import('../lib/client/Notifier.js')
+  const box = document.body.appendChild(document.createElement('div'))
+  const store = notifyStore()
+  const shown = []
+  const opened = []
+  let selected
+  const runtime = new NotifierRuntime({
+    store,
+    sessions: () => ({ list: { getSnapshot: () => ({ byId: selected ? { [selected]: { retainedBy: { mainView: 1 } } } : {} }) } }),
+    workspace: () => ({ openSession: (id) => opened.push(id) }),
+    scope: { document, Notification: class {
+      static permission = 'granted'
+      constructor() { shown.push(this) }
+    } },
+  })
+  try {
+    store.patch({ running: true, config: { notifyEnabled: true, notifySound: 'off' } })
+    await renderInto(box, React.createElement(NotifyPanel))
+    const button = (text) => [...box.querySelectorAll('button')].find((node) => node.textContent === text)
+    const jump = button('测试会话跳转')
+    await React.act(async () => jump.click())
+    must(!shown.length && box.textContent.includes('先打开一条会话'), '没有选中的会话时不能假装发出跳转测试')
+    selected = 'first'
+    await React.act(async () => jump.click())
+    must(shown.length === 1 && box.textContent.includes('请点击系统通知'), '发送后应明确点击系统通知才能验证跳转')
+    selected = 'next'
+    await React.act(async () => { shown[0].onclick() })
+    must(opened[0] === 'first' && box.textContent.includes('已请求打开会话') && !box.textContent.includes('请点击系统通知'),
+      '测试须固定发送时的会话，并以跳转反馈替换点击指引')
+    await React.act(async () => jump.click())
+    await React.act(async () => { shown[1].onerror() })
+    must(box.querySelector('.px-notify-health .px-warn')?.textContent.includes('已改用页内提示')
+      && !box.textContent.includes('请点击系统通知'), '异步失败应在面板里即时替换成功指引')
+    await React.act(async () => document.querySelector('#px-toast-host .px-toast-clickable').click())
+    must(opened[1] === 'next' && box.textContent.includes('页内提示 · 已请求打开会话'), '页内提示也应打开原会话并标明点击来源')
+    await React.act(async () => store.setConfig({ notifyEnabled: false }))
+    must(jump.disabled && button('发一条测试通知').disabled, '关闭总开关后两种测试都应禁用')
+    results.push('通知面板：无会话提示、测试按钮、固定跳转目标、异步失败与页内回退、总开关')
+  } finally {
+    await unmountAll()
+    runtime.dispose()
+    box.remove()
+  }
+}
+
 console.log('真实 DOM 闸门（jsdom）通过：')
 for (const line of results) console.log(`  ✓ ${line}`)
